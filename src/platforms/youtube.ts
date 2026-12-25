@@ -292,18 +292,24 @@ const offlineSnapshot = (channel: string): StreamSnapshot => ({
 
 /** Último vídeo del canal: feed RSS primero, página del canal como fallback. */
 async function getLatest(channel: string): Promise<YtEntry | LatestVideo | null> {
-  const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channel)}`;
+  let channelId = channel;
+  if (!CHANNEL_ID_RE.test(channelId)) {
+    const resolved = await resolveHandle(channelId.replace(/^@/, ""));
+    if (!resolved?.channelId) return null;
+    channelId = resolved.channelId;
+  }
+  const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
   const r = await httpGet(feedUrl);
   if (r.ok) {
     const entries = parseFeed(r.body);
     if (entries.length > 0) return entries[0]!;
   }
   // Fallback: página de vídeos del canal (/videos tab)
-  const page = await httpGet(`https://www.youtube.com/channel/${encodeURIComponent(channel)}/videos`);
+  const page = await httpGet(`https://www.youtube.com/channel/${encodeURIComponent(channelId)}/videos`);
   if (!page.ok) return null;
   const v = extractLatestFromChannelPage(page.body);
   if (!v) {
-    log(`⚠️ YouTube: no se pudo extraer el último vídeo del canal ${channel} (HTML puede haber cambiado)`);
+    log(`⚠️ YouTube: no se pudo extraer el último vídeo del canal ${channelId} (HTML puede haber cambiado)`);
     return null;
   }
   return {

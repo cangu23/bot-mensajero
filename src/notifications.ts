@@ -59,7 +59,12 @@ export async function notifyLive(
   streamer: Streamer,
   snap: StreamSnapshot,
 ): Promise<NotifyResult | null> {
-  const channelId = streamer.notifyChannelId ?? cfg.notifyChannelId;
+  const fallbackChannelId = cfg.streamers.find((s) => s.notifyChannelId)?.notifyChannelId ?? null;
+  const usedFallback = !streamer.notifyChannelId && !cfg.notifyChannelId && Boolean(fallbackChannelId);
+  const channelId = streamer.notifyChannelId ?? cfg.notifyChannelId ?? fallbackChannelId;
+  if (usedFallback) {
+    log(`ℹ️ ${guild.id}: usando canal de respaldo ${channelId} para ${streamer.displayName} (configura /config canal para fijar uno global).`);
+  }
   const channel = await fetchNotifyChannel(guild, channelId);
   if (!channel) {
     log(`⚠️ ${guild.id}: sin canal de avisos para ${streamer.displayName}. Usa /config canal (global) o la opción anuncios al añadir.`);

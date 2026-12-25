@@ -1,8 +1,10 @@
 import type { Client } from "discord.js";
 import { env } from "./env.js";
 import { log } from "./logger.js";
+import { adapters } from "./platforms/index.js";
 import type { Store } from "./store.js";
 import type { Platform, Streamer } from "./types.js";
+import { parseColor } from "./util.js";
 
 interface CreatorProfileItem {
   id: string;
@@ -10,6 +12,7 @@ interface CreatorProfileItem {
   twitchUrl?: string | null;
   youtubeUrl?: string | null;
   kickUrl?: string | null;
+  themeColor?: string | null;
   isApproved?: boolean;
   user?: {
     id: string;
@@ -29,7 +32,10 @@ interface ParsedStreamTarget {
   platform: Platform;
   channel: string;
   displayName: string;
+  color: number | null;
 }
+
+const ytHandleCache = new Map<string, string>();
 
 let syncIntervalHandle: NodeJS.Timeout | null = null;
 let isSyncRunning = false;
@@ -40,6 +46,7 @@ let isSyncRunning = false;
 export function extractStreamTargets(profile: CreatorProfileItem): ParsedStreamTarget[] {
   const targets: ParsedStreamTarget[] = [];
   const displayName = (profile.displayName?.trim() || profile.user?.username?.trim() || "Creador Estelar").trim();
+  const color = parseColor(profile.themeColor ?? null);
 
   // 1. Twitch
   if (profile.twitchUrl) {
@@ -49,6 +56,7 @@ export function extractStreamTargets(profile: CreatorProfileItem): ParsedStreamT
         platform: "twitch",
         channel: match[1].toLowerCase(),
         displayName,
+        color,
       });
     }
   }
@@ -63,12 +71,14 @@ export function extractStreamTargets(profile: CreatorProfileItem): ParsedStreamT
         platform: "youtube",
         channel: matchHandle[1],
         displayName,
+        color,
       });
     } else if (matchChannel && matchChannel[1]) {
       targets.push({
         platform: "youtube",
         channel: matchChannel[1],
         displayName,
+        color,
       });
     }
   }
@@ -81,6 +91,7 @@ export function extractStreamTargets(profile: CreatorProfileItem): ParsedStreamT
         platform: "kick",
         channel: match[1].toLowerCase(),
         displayName,
+        color,
       });
     }
   }
@@ -142,15 +153,34 @@ export async function syncCreatorsFromGremio(
       return { added: 0, updated: 0, total: 0 };
     }
 
-    // Extraer todos los canales válidos
+    // Extraer todos los canales válidos (resolviendo @handles de YouTube a channelId UC...)
     const streamTargetsMap = new Map<string, ParsedStreamTarget>(); // `${platform}:${channel}` -> target
+    const legacyYoutubeHandles = new Map<string, string>(); // `youtube:UC...` -> `youtube:@handle`
 
     for (const profile of allProfiles) {
       const targets = extractStreamTargets(profile);
       for (const t of targets) {
-        const id = `${t.platform}:${t.channel}`;
+        let resolvedTarget = t;
+        if (t.platform === "youtube" && t.channel.startsWith("@")) {
+          const cached = ytHandleCache.get(t.channel);
+          let channelId = cached ?? null;
+          if (!channelId) {
+            const resolved = await adapters.youtube.resolve(t.channel).catch(() => null);
+            if (resolved?.channel) {
+              channelId = resolved.channel;
+              ytHandleCache.set(t.channel, channelId);
+            }
+          }
+          if (!channelId) {
+            log(`✧ [GremioSync] No se pudo resolver YouTube ${t.channel} para ${t.displayName}`);
+            continue;
+          }
+          resolvedTarget = { ...t, channel: channelId };
+          legacyYoutubeHandles.set(`youtube:${channelId}`, `youtube:${t.channel}`);
+        }
+        const id = `${resolvedTarget.platform}:${resolvedTarget.channel}`;
         if (!streamTargetsMap.has(id)) {
-          streamTargetsMap.set(id, t);
+          streamTargetsMap.set(id, resolvedTarget);
         }
       }
     }
@@ -160,6 +190,11 @@ export async function syncCreatorsFromGremio(
 
     for (const guild of guilds) {
       for (const [id, target] of streamTargetsMap.entries()) {
+        const legacyId = legacyYoutubeHandles.get(id);
+        if (legacyId && store.getStreamer(guild.id, legacyId)) {
+          store.removeStreamer(guild.id, legacyId);
+        }
+
         const existing = store.getStreamer(guild.id, id);
 
         if (!existing) {
@@ -173,7 +208,7 @@ export async function syncCreatorsFromGremio(
             liveRoleId: null,
             offlineRoleId: null,
             notifyChannelId: null, // hereda el canal por defecto del gremio
-            color: null,
+            color: target.color ?? null,
             message: null,
             enabled: true,
           };
@@ -183,7 +218,7 @@ export async function syncCreatorsFromGremio(
         } else if (existing.displayName !== target.displayName && target.displayName) {
           // Actualizar nombre visible si cambió en la web
           existing.displayName = target.displayName;
-          store.updateStreamer(existing);
+          store.updateStreamer(guild.id, existing);
           updatedCount++;
         }
       }

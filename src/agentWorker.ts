@@ -148,7 +148,7 @@ async function ejecutarOrden(
       return confirmar("completada", "No hay streamers vigilados todavía.");
     }
     const lineas = cfg.streamers.map((s) => {
-      const st = store.getState(s.id);
+      const st = store.getState(guildId, s.id);
       return `${st.isLive ? "🔴 EN VIVO" : "⚫ offline"} — ${s.displayName} (${s.platform}) [${s.id}]`;
     });
     return confirmar("completada", `Vigilando ${cfg.streamers.length}: ${lineas.join(" | ").slice(0, 350)}`);

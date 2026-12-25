@@ -329,12 +329,12 @@ async function cmdRemove(interaction: Interaction, store: Store): Promise<void> 
     return;
   }
   // Si estaba en directo, cerramos la entrada de historial y quitamos roles
-  const st = store.getState(streamer.id);
+  const st = store.getState(interaction.guildId, streamer.id);
   if (st.isLive) {
     store.finalizeHistory(st.activeHistoryId ?? "", new Date().toISOString(), st.peakViewers ?? 0);
     st.isLive = false;
     st.activeHistoryId = null;
-    store.setState(streamer.id, st);
+    store.setState(interaction.guildId, streamer.id, st);
     if (interaction.guild && streamer.discordUserId) {
       await applyOffline(interaction.guild, store.getGuild(interaction.guildId), streamer);
     }
@@ -350,7 +350,7 @@ async function cmdList(interaction: Interaction, store: Store): Promise<void> {
     return;
   }
   const lines = cfg.streamers.map((s, i) => {
-    const st = store.getState(s.id);
+    const st = store.getState(interaction.guildId!, s.id);
     const live = st.isLive ? "🔴 **EN DIRECTO**" : "⚪ fuera";
     const discord = s.discordUserId ? `<@${s.discordUserId}>` : "—";
     const ping = s.mentionRoleId ? `<@&${s.mentionRoleId}>` : "—";

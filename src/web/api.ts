@@ -178,7 +178,7 @@ async function apiGetConfig(ctx: ApiContext): Promise<void> {
   const cfg = ctx.store.getGuild(guild.id);
   const streamers = await Promise.all(
     cfg.streamers.map(async (s) => {
-      const st = ctx.store.getState(s.id);
+      const st = ctx.store.getState(guild.id, s.id);
       let avatarUrl = avatarCache.get(`${s.platform}:${s.channel.toLowerCase()}`)?.url ?? null;
       if (!avatarUrl) {
         try {
@@ -377,16 +377,16 @@ async function apiUpdateStreamer(ctx: ApiContext, id: string): Promise<void> {
   }
 
   // Si se desactiva estando en directo, cerramos historial y quitamos roles
-  const st = ctx.store.getState(streamer.id);
+  const st = ctx.store.getState(guild.id, streamer.id);
   if (oldEnabled && !streamer.enabled && st.isLive) {
     ctx.store.finalizeHistory(st.activeHistoryId ?? "", new Date().toISOString(), st.peakViewers ?? 0);
     st.isLive = false;
     st.activeHistoryId = null;
-    ctx.store.setState(streamer.id, st);
+    ctx.store.setState(guild.id, streamer.id, st);
     if (streamer.discordUserId) await applyOffline(guild, cfg, streamer);
   }
 
-  ctx.store.updateStreamer(streamer);
+  ctx.store.updateStreamer(guild.id, streamer);
   ctx.sendJson(200, { ok: true });
 }
 
@@ -404,12 +404,12 @@ async function apiDeleteStreamer(ctx: ApiContext, id: string): Promise<void> {
     ctx.sendJson(500, { error: "No se pudo eliminar" });
     return;
   }
-  const st = ctx.store.getState(id);
+  const st = ctx.store.getState(guild.id, id);
   if (st.isLive) {
     ctx.store.finalizeHistory(st.activeHistoryId ?? "", new Date().toISOString(), st.peakViewers ?? 0);
     st.isLive = false;
     st.activeHistoryId = null;
-    ctx.store.setState(id, st);
+    ctx.store.setState(guild.id, id, st);
     if (streamer.discordUserId) await applyOffline(guild, cfg, streamer);
   }
   log(`🌐 Panel: eliminado streamer ${id}`);

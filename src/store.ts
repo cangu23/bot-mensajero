@@ -90,7 +90,7 @@ export class Store {
       );
 
       CREATE TABLE IF NOT EXISTS streamers (
-        id               TEXT PRIMARY KEY,
+        id               TEXT NOT NULL,
         guild_id         TEXT NOT NULL,
         platform         TEXT NOT NULL,
         channel          TEXT NOT NULL,
@@ -103,11 +103,13 @@ export class Store {
         color            INTEGER,
         message          TEXT,
         enabled          INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (guild_id, id),
         FOREIGN KEY (guild_id) REFERENCES guilds(guild_id) ON DELETE CASCADE
       );
 
       CREATE TABLE IF NOT EXISTS states (
-        streamer_id           TEXT PRIMARY KEY,
+        guild_id              TEXT NOT NULL DEFAULT '',
+        streamer_id           TEXT NOT NULL,
         is_live               INTEGER NOT NULL DEFAULT 0,
         consecutive_offline   INTEGER NOT NULL DEFAULT 0,
         notify_message_id     TEXT,
@@ -118,7 +120,8 @@ export class Store {
         last_video_id         TEXT,
         last_checked_video_id TEXT,
         active_history_id     TEXT,
-        peak_viewers          INTEGER NOT NULL DEFAULT 0
+        peak_viewers          INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, streamer_id)
       );
 
       CREATE TABLE IF NOT EXISTS history (
@@ -145,6 +148,85 @@ export class Store {
       this.db.exec("ALTER TABLE states ADD COLUMN last_live_at TEXT");
     } catch {
       // Ignorar si la columna ya existe
+    }
+
+    // Migraciones automáticas idempotentes al esquema multi-servidor (PK compuesta con guild_id)
+    const stateCols = this.db.prepare("PRAGMA table_info(states)").all() as Array<{ name: string; pk: number }>;
+    const streamerCols = this.db.prepare("PRAGMA table_info(streamers)").all() as Array<{ name: string; pk: number }>;
+    const needsStatesMigration = !stateCols.some((c) => c.name === "guild_id");
+    const guildPkCol = streamerCols.find((c) => c.name === "guild_id");
+    const needsStreamersMigration = Boolean(guildPkCol && guildPkCol.pk === 0);
+
+    if (needsStatesMigration || needsStreamersMigration) {
+      this.db.pragma("foreign_keys = OFF");
+      try {
+        const migrate = this.db.transaction(() => {
+          if (needsStatesMigration) {
+            this.db.exec(`
+              CREATE TABLE states_v2 (
+                guild_id              TEXT NOT NULL DEFAULT '',
+                streamer_id           TEXT NOT NULL,
+                is_live               INTEGER NOT NULL DEFAULT 0,
+                consecutive_offline   INTEGER NOT NULL DEFAULT 0,
+                notify_message_id     TEXT,
+                notify_channel_id     TEXT,
+                title                 TEXT,
+                started_at            TEXT,
+                last_live_at          TEXT,
+                last_video_id         TEXT,
+                last_checked_video_id TEXT,
+                active_history_id     TEXT,
+                peak_viewers          INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, streamer_id)
+              );
+              INSERT OR IGNORE INTO states_v2
+                (guild_id, streamer_id, is_live, consecutive_offline, notify_message_id, notify_channel_id,
+                 title, started_at, last_live_at, last_video_id, last_checked_video_id, active_history_id, peak_viewers)
+              SELECT COALESCE(st.guild_id, ''), s.streamer_id, s.is_live, s.consecutive_offline,
+                     s.notify_message_id, s.notify_channel_id, s.title, s.started_at,
+                     s.last_live_at, s.last_video_id, s.last_checked_video_id, s.active_history_id, s.peak_viewers
+              FROM states s
+              LEFT JOIN streamers st ON st.id = s.streamer_id;
+              DROP TABLE states;
+              ALTER TABLE states_v2 RENAME TO states;
+            `);
+          }
+          if (needsStreamersMigration) {
+            this.db.exec(`
+              CREATE TABLE streamers_v2 (
+                id               TEXT NOT NULL,
+                guild_id         TEXT NOT NULL,
+                platform         TEXT NOT NULL,
+                channel          TEXT NOT NULL,
+                display_name     TEXT NOT NULL,
+                discord_user_id  TEXT,
+                mention_role_id  TEXT,
+                live_role_id     TEXT,
+                offline_role_id  TEXT,
+                notify_channel_id TEXT,
+                color            INTEGER,
+                message          TEXT,
+                enabled          INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (guild_id, id),
+                FOREIGN KEY (guild_id) REFERENCES guilds(guild_id) ON DELETE CASCADE
+              );
+              INSERT OR IGNORE INTO streamers_v2
+                (id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
+                 live_role_id, offline_role_id, notify_channel_id, color, message, enabled)
+              SELECT id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
+                     live_role_id, offline_role_id, notify_channel_id, color, message, enabled
+              FROM streamers;
+              DROP TABLE streamers;
+              ALTER TABLE streamers_v2 RENAME TO streamers;
+              CREATE INDEX IF NOT EXISTS idx_streamers_guild ON streamers(guild_id);
+            `);
+          }
+        });
+        migrate();
+        log("🔄 Esquema SQLite migrado automáticamente a claves compuestas por servidor.");
+      } finally {
+        this.db.pragma("foreign_keys = ON");
+      }
     }
   }
 
@@ -189,13 +271,17 @@ export class Store {
         }
 
         for (const [streamerId, st] of Object.entries(states)) {
+          const ownerGuild =
+            Object.entries(guilds).find(([, cfg]) =>
+              (cfg.streamers ?? []).some((s) => s.id === streamerId),
+            )?.[0] ?? "";
           this.db.prepare(`
             INSERT OR IGNORE INTO states
-              (streamer_id, is_live, consecutive_offline, notify_message_id, notify_channel_id,
+              (guild_id, streamer_id, is_live, consecutive_offline, notify_message_id, notify_channel_id,
                title, started_at, last_video_id, last_checked_video_id, active_history_id, peak_viewers)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
-            streamerId, st.isLive ? 1 : 0, st.consecutiveOffline ?? 0,
+            ownerGuild, streamerId, st.isLive ? 1 : 0, st.consecutiveOffline ?? 0,
             st.notifyMessageId ?? null, st.notifyChannelId ?? null,
             st.title ?? null, st.startedAt ?? null,
             st.lastVideoId ?? null, st.lastCheckedVideoId ?? null,
@@ -333,7 +419,7 @@ export class Store {
   }
 
   /** Persiste cambios a un Streamer concreto (llamado cuando se edita via API). */
-  updateStreamer(streamer: Streamer): void {
+  updateStreamer(guildId: string, streamer: Streamer): void {
     this.db.prepare(`
       UPDATE streamers SET
         display_name      = ?,
@@ -345,7 +431,7 @@ export class Store {
         color             = ?,
         message           = ?,
         enabled           = ?
-      WHERE id = ?
+      WHERE id = ? AND guild_id = ?
     `).run(
       streamer.displayName,
       streamer.discordUserId ?? null,
@@ -357,23 +443,24 @@ export class Store {
       streamer.message ?? null,
       streamer.enabled ? 1 : 0,
       streamer.id,
+      guildId,
     );
     this.onChange?.();
   }
 
   // ── Stream states ──────────────────────────────────────────────────────────
 
-  getState(streamerId: string): StreamState {
+  getState(guildId: string, streamerId: string): StreamState {
     const row = this.db.prepare(`
-      SELECT * FROM states WHERE streamer_id = ?
-    `).get(streamerId) as Record<string, unknown> | undefined;
+      SELECT * FROM states WHERE guild_id = ? AND streamer_id = ?
+    `).get(guildId, streamerId) as Record<string, unknown> | undefined;
 
     if (!row) {
       const s = defaultState();
       // Insertamos el estado por defecto
       this.db.prepare(`
-        INSERT OR IGNORE INTO states (streamer_id) VALUES (?)
-      `).run(streamerId);
+        INSERT OR IGNORE INTO states (guild_id, streamer_id) VALUES (?, ?)
+      `).run(guildId, streamerId);
       return s;
     }
 
@@ -392,13 +479,13 @@ export class Store {
     };
   }
 
-  setState(streamerId: string, state: StreamState): void {
+  setState(guildId: string, streamerId: string, state: StreamState): void {
     this.db.prepare(`
       INSERT INTO states
-        (streamer_id, is_live, consecutive_offline, notify_message_id, notify_channel_id,
+        (guild_id, streamer_id, is_live, consecutive_offline, notify_message_id, notify_channel_id,
          title, started_at, last_live_at, last_video_id, last_checked_video_id, active_history_id, peak_viewers)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(streamer_id) DO UPDATE SET
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(guild_id, streamer_id) DO UPDATE SET
         is_live               = excluded.is_live,
         consecutive_offline   = excluded.consecutive_offline,
         notify_message_id     = excluded.notify_message_id,
@@ -411,6 +498,7 @@ export class Store {
         active_history_id     = excluded.active_history_id,
         peak_viewers          = excluded.peak_viewers
     `).run(
+      guildId,
       streamerId,
       state.isLive ? 1 : 0,
       state.consecutiveOffline,

@@ -113,12 +113,15 @@ export class Monitor {
         // En plataformas basadas en scraping (YouTube, Kick), no consultar más de 1 vez cada 60s
         // Twitch usa la API oficial y se consulta a máxima velocidad (en cada intervalo)
         if (streamer.platform !== "twitch") {
-          const lastCheck = this.lastPlatformPoll.get(streamer.id) ?? 0;
+          const pollKey = `${guild.id}:${streamer.id}`;
+          const lastCheck = this.lastPlatformPoll.get(pollKey) ?? 0;
           if (now - lastCheck < 55_000) {
             continue;
           }
+          this.lastPlatformPoll.set(pollKey, now);
+        } else {
+          this.lastPlatformPoll.set(`${guild.id}:${streamer.id}`, now);
         }
-        this.lastPlatformPoll.set(streamer.id, now);
         summary.total++;
         tasks.push(this.checkStreamer(guild, cfg, streamer, summary));
       }
@@ -137,7 +140,7 @@ export class Monitor {
       summary.errors++;
       return;
     }
-    const state = this.store.getState(streamer.id);
+    const state = this.store.getState(guild.id, streamer.id);
     let result: CheckResult;
     try {
       result = await adapter.check(streamer, state);
@@ -164,9 +167,6 @@ export class Monitor {
       state.consecutiveOffline = 0;
       if (!state.isLive) {
         // Transición: empieza el directo
-        state.isLive = true;
-        state.title = snap.title ?? null;
-
         let safeStartedAt = snap.startedAt;
         if (safeStartedAt) {
           const startTime = new Date(safeStartedAt).getTime();
@@ -183,13 +183,24 @@ export class Monitor {
           safeStartedAt = new Date().toISOString();
         }
 
+        const sent = await notifyLive(guildObj, cfg, streamer, { ...snap, startedAt: safeStartedAt });
+        if (!sent) {
+          this.logSkipped(
+            `${guild.id}:${streamer.id}`,
+            "en directo, pero no se pudo publicar el aviso en Discord; reintentando en el próximo ciclo",
+          );
+          summary.skipped++;
+          return;
+        }
+
+        state.isLive = true;
+        state.title = snap.title ?? null;
         state.startedAt = safeStartedAt;
         state.lastLiveAt = safeStartedAt;
         state.peakViewers = snap.viewers ?? 0;
-        const sent = await notifyLive(guildObj, cfg, streamer, { ...snap, startedAt: safeStartedAt });
-        state.notifyMessageId = sent?.message.id ?? null;
+        state.notifyMessageId = sent.message.id;
         // Guardamos el canal REAL donde se publicó (puede ser el propio del streamer)
-        state.notifyChannelId = sent?.channelId ?? null;
+        state.notifyChannelId = sent.channelId;
         // Historial: abrimos una entrada para este directo
         const historyId = randomUUID();
         state.activeHistoryId = historyId;
@@ -292,6 +303,6 @@ export class Monitor {
       state.consecutiveOffline = 0;
     }
 
-    this.store.setState(streamer.id, state);
+    this.store.setState(guild.id, streamer.id, state);
   }
 }
