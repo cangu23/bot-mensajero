@@ -77,7 +77,29 @@ const commandList = [
         .addRoleOption((o) => o.setName("rol").setDescription("El rol (opcional si usas quitar)"))
         .addBooleanOption((o) => o.setName("quitar").setDescription("Quitar el rol configurado")),
     )
+    .addSubcommand((s) =>
+      s
+        .setName("rol-web")
+        .setDescription("Mapear un rol o plan de Gremio Web a un rol de Discord")
+        .addStringOption((o) =>
+          o
+            .setName("tipo")
+            .setDescription("Rol o plan de Gremio Estelar")
+            .setRequired(true)
+            .addChoices(
+              { name: "VTuber", value: "VTUBER" },
+              { name: "Streamer", value: "STREAMER" },
+              { name: "Maid", value: "MAID" },
+              { name: "Plan Astro", value: "ASTRO" },
+              { name: "Plan Nova Pro", value: "NOVA" },
+              { name: "Plan Stellar Elite", value: "STELLAR" },
+            ),
+        )
+        .addRoleOption((o) => o.setName("rol").setDescription("Rol de Discord a asignar (opcional si usas quitar)"))
+        .addBooleanOption((o) => o.setName("quitar").setDescription("Quitar este mapeo")),
+    )
     .addSubcommand((s) => s.setName("ver").setDescription("Ver la configuración actual")),
+  new SlashCommandBuilder().setName("vincular").setDescription("Vincula tu cuenta de Discord con Gremio Estelar (+150 Stardust)"),
   new SlashCommandBuilder().setName("comprobar").setDescription("Forzar una comprobación de todos los streamers ahora"),
   new SlashCommandBuilder().setName("estado").setDescription("Estado del bot y de las plataformas"),
   new SlashCommandBuilder().setName("ms").setDescription("Abrir el panel de gestión del gremio"),
@@ -157,7 +179,7 @@ async function runCommand(interaction: Interaction, store: Store, monitor: Monit
     return;
   }
   const name = interaction.commandName;
-  if (name !== "ayuda" && !isAdmin(interaction)) {
+  if (name !== "ayuda" && name !== "vincular" && !isAdmin(interaction)) {
     await interaction.reply({
       content: "🔒 Necesitas permiso **Gestionar servidor** o **Administrador** para usar este comando.",
       ephemeral: true,
@@ -168,6 +190,8 @@ async function runCommand(interaction: Interaction, store: Store, monitor: Monit
   switch (name) {
     case "ayuda":
       return cmdAyuda(interaction);
+    case "vincular":
+      return cmdVincular(interaction);
     case "anadir":
       return cmdAdd(interaction, store);
     case "quitar":
@@ -393,7 +417,32 @@ async function cmdConfig(interaction: Interaction, store: Store): Promise<void> 
     return;
   }
 
+  if (sub === "rol-web") {
+    const tipo = interaction.options.getString("tipo", true).toUpperCase();
+    const quitar = interaction.options.getBoolean("quitar") ?? false;
+    const role = interaction.options.getRole("rol");
+    const nextMap = { ...(cfg.roleMap ?? {}) };
+    if (quitar || !role) {
+      delete nextMap[tipo];
+      cfg.roleMap = nextMap;
+      store.persist();
+      await interaction.reply({ content: `✅ Mapeo de **${tipo}** eliminado.`, ephemeral: true });
+      return;
+    }
+    nextMap[tipo] = role.id;
+    cfg.roleMap = nextMap;
+    store.persist();
+    await interaction.reply({
+      content: `✅ **${tipo}** en Gremio Web ahora se sincronizará con <@&${role.id}>.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
   if (sub === "ver") {
+    const mapped = Object.entries(cfg.roleMap ?? {})
+      .map(([k, v]) => `**${k}**: <@&${v}>`)
+      .join("\n");
     const embed = new EmbedBuilder()
       .setColor(0x5865f2)
       .setTitle("⚙️ Configuración del gremio")
@@ -402,6 +451,7 @@ async function cmdConfig(interaction: Interaction, store: Store): Promise<void> 
         { name: "🟢 Rol en directo", value: cfg.liveRoleId ? `<@&${cfg.liveRoleId}>` : "—", inline: true },
         { name: "⚪ Rol fuera de directo", value: cfg.offlineRoleId ? `<@&${cfg.offlineRoleId}>` : "—", inline: true },
         { name: "👀 Streamers vigilados", value: `${cfg.streamers.length}`, inline: true },
+        { name: "🔗 Roles sincronizados (web)", value: mapped || "— (usa /config rol-web)", inline: false },
       );
     await interaction.reply({ embeds: [embed], ephemeral: true });
     return;
@@ -498,6 +548,7 @@ async function cmdSincronizar(interaction: Interaction, store: Store): Promise<v
         `Se consultaron los directorios oficiales de VTubers y Streamers en **gremioestelar.com**.\n\n` +
         `• **Nuevos canales registrados:** \`${res.added}\`\n` +
         `• **Canales actualizados:** \`${res.updated}\`\n` +
+        `• **Canales pausados (baja en web):** \`${res.paused}\`\n` +
         `• **Total de canales activos vigilados:** \`${res.total}\`\n\n` +
         `*El bot vigilará sus directos automáticamente sin necesidad de agregarlos a mano.*`
       )
@@ -508,4 +559,28 @@ async function cmdSincronizar(interaction: Interaction, store: Store): Promise<v
       content: `❌ Error durante la sincronización: ${err?.message || err}`,
     });
   }
+}
+
+async function cmdVincular(interaction: Interaction): Promise<void> {
+  if (!interaction.isChatInputCommand()) return;
+  const linkUrl = `${env.GREMIO_WEB_URL}/settings`;
+  const embed = new EmbedBuilder()
+    .setColor(0x8b5cf6)
+    .setTitle("✦ Vincula tu cuenta con Gremio Estelar")
+    .setDescription(
+      "Conecta tu cuenta de Discord en **gremioestelar.com** para:\n\n" +
+      "• **+150 Stardust** de bienvenida la primera vez\n" +
+      "• Rol automático **En directo** cuando transmitas\n" +
+      "• Sincronización automática de tus roles y plan (VTuber, Streamer, Maid, Astro, Nova Pro, Stellar Elite)\n" +
+      "• Botón a tu perfil del Gremio en cada aviso de directo",
+    )
+    .setFooter({ text: "Gremio Estelar · Ajustes de cuenta" });
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setStyle(ButtonStyle.Link)
+      .setLabel("🔗 Vincular en Gremio Estelar")
+      .setURL(linkUrl),
+  );
+  await interaction.reply({ embeds: [embed], components: [row], ephemeral: true });
 }

@@ -14,6 +14,9 @@ export const env = {
   WEB_PANEL_URL: process.env.WEB_PANEL_URL ?? process.env.RENDER_EXTERNAL_URL ?? "",
   /** Integración con Gremio Web: auto-sincronización de VTubers y Streamers */
   GREMIO_API_URL: process.env.GREMIO_API_URL ?? "https://gremioweb-hnq1.onrender.com/api",
+  GREMIO_WEB_URL: (process.env.GREMIO_WEB_URL ?? "https://www.gremioestelar.com").replace(/\/+$/, ""),
+  BOT_SYNC_SECRET: process.env.BOT_SYNC_SECRET ?? "",
+  AGENT_COORD_CHANNEL: process.env.AGENT_COORD_CHANNEL ?? "1466445473509412876",
   AUTO_SYNC_GREMIO: process.env.AUTO_SYNC_GREMIO !== "false",
   GREMIO_SYNC_INTERVAL_MS: Number(process.env.GREMIO_SYNC_INTERVAL_MS ?? "600000") || 600000,
 };

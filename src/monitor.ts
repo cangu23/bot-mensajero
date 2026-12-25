@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Client, Guild } from "discord.js";
+import { reportLiveToGremio, reportStreamEndToGremio } from "./gremioSync.js";
 import { log } from "./logger.js";
 import { markOffline, notifyLive } from "./notifications.js";
 import { adapters } from "./platforms/index.js";
@@ -8,6 +9,7 @@ import type { CheckResult } from "./platforms/types.js";
 import { applyLive, applyOffline } from "./roles.js";
 import { Store } from "./store.js";
 import type { GuildConfig, Streamer } from "./types.js";
+import { platformUrl } from "./util.js";
 
 /** Comprobaciones consecutivas "no hay directo" antes de darlo por terminado (evita parpadeos de API) */
 const CONFIRM_OFFLINE_CHECKS = 2;
@@ -183,6 +185,14 @@ export class Monitor {
           safeStartedAt = new Date().toISOString();
         }
 
+        void reportLiveToGremio({
+          platform: streamer.platform,
+          channel: streamer.channel,
+          isLive: true,
+          title: snap.title,
+          url: snap.url,
+        });
+
         const sent = await notifyLive(guildObj, cfg, streamer, { ...snap, startedAt: safeStartedAt });
         if (!sent) {
           this.logSkipped(
@@ -287,6 +297,21 @@ export class Monitor {
         }
 
         await markOffline(guildObj, cfg, streamer, { ...state, endedAt: realEndedAt });
+        // Reportar estadísticas del directo finalizado a Gremio Web (duración, pico y recompensas)
+        const durationMinutes =
+          !isNaN(startMs) && !isNaN(endMs) && endMs > startMs
+            ? Math.round((endMs - startMs) / 60_000)
+            : 0;
+        void reportStreamEndToGremio({
+          platform: streamer.platform,
+          channel: streamer.channel,
+          startedAt: state.startedAt ?? undefined,
+          endedAt: realEndedAt,
+          durationMinutes,
+          peakViewers: state.peakViewers ?? 0,
+          title: state.title ?? undefined,
+          url: platformUrl(streamer.platform, streamer.channel),
+        });
         // Historial: cerramos la entrada abierta con la hora y pico reales
         this.store.finalizeHistory(state.activeHistoryId ?? "", realEndedAt, state.peakViewers ?? 0);
         state.activeHistoryId = null;

@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
-import { extractStreamTargets } from "./gremioSync.js";
+import { extractStreamTargets, syncCreatorsFromGremio } from "./gremioSync.js";
 import { Monitor } from "./monitor.js";
-import { notifyLive } from "./notifications.js";
+import { clearMissingChannelAlerts, notifyLive } from "./notifications.js";
 import { adapters } from "./platforms/index.js";
+import { env } from "./env.js";
 import { Store } from "./store.js";
 import type { Streamer } from "./types.js";
+import { startWebServer, stopWebServer } from "./web/server.js";
 
 function withTempDb(fn: (dbPath: string) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "mensajero-test-"));
@@ -145,12 +147,210 @@ test("extractStreamTargets extrae Twitch, Kick y themeColor de J2Moon", () => {
     channel: "j2moonvr",
     displayName: "J2Moon",
     color: 0x8a2be2,
+    discordId: null,
+    profileUrl: null,
   });
   assert.deepEqual(targets[1], {
     platform: "kick",
     channel: "j2moonvr",
     displayName: "J2Moon",
     color: 0x8a2be2,
+    discordId: null,
+    profileUrl: null,
+  });
+});
+
+test("Store preserva gremioProfileUrl, managedByGremio y roleMap en exportJson/importJson", async () => {
+  await withTempDb((dbPath) => {
+    const store = new Store(dbPath);
+    try {
+      const cfg = store.getGuild("g-1");
+      cfg.roleMap = { VTUBER: "r-vt", STELLAR: "r-st" };
+      store.addStreamer(
+        "g-1",
+        makeStreamer({
+          gremioProfileUrl: "https://www.gremioestelar.com/streamer/u-j2",
+          managedByGremio: true,
+        }),
+      );
+      const exported = store.exportJson();
+
+      const store2 = new Store(dbPath.replace("store.db", "store2.db"));
+      try {
+        assert.equal(store2.importJson(exported), true);
+        assert.deepEqual(store2.getGuild("g-1").roleMap, { VTUBER: "r-vt", STELLAR: "r-st" });
+        const s = store2.getStreamer("g-1", "twitch:j2moonvr");
+        assert.equal(s?.gremioProfileUrl, "https://www.gremioestelar.com/streamer/u-j2");
+        assert.equal(s?.managedByGremio, true);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("syncCreatorsFromGremio auto-pausa creadores dados de baja sin tocar manuales", async () => {
+  await withTempDb(async (dbPath) => {
+    const store = new Store(dbPath);
+    const originalFetch = globalThis.fetch;
+    const prevSecret = env.BOT_SYNC_SECRET;
+    env.BOT_SYNC_SECRET = "test-secret-sync";
+    try {
+      store.addStreamer("g-sync", makeStreamer({ id: "twitch:removed_creator", channel: "removed_creator", displayName: "Baja", managedByGremio: true, enabled: true }));
+      store.addStreamer("g-sync", makeStreamer({ id: "twitch:manual_creator", channel: "manual_creator", displayName: "Manual", managedByGremio: false, enabled: true }));
+
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("/bot-bridge/directory")) {
+          return new Response(
+            JSON.stringify({
+              creators: [
+                {
+                  userId: "u-j2",
+                  username: "J2Moon",
+                  displayName: "J2Moon",
+                  profileType: "streamer",
+                  profileUrl: "https://www.gremioestelar.com/streamer/u-j2",
+                  twitchUrl: "https://www.twitch.tv/j2moonvr",
+                  kickUrl: "https://kick.com/j2moonvr",
+                  themeColor: "#8a2be2",
+                  role: "STREAMER",
+                  effectivePlan: "STELLAR",
+                  discordId: "999888777",
+                },
+              ],
+              linkedMembers: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      };
+
+      const fakeClient = {
+        guilds: {
+          cache: new Map([["g-sync", { id: "g-sync", members: { cache: new Map(), fetch: async () => null } }]]),
+        },
+      };
+
+      const res = await syncCreatorsFromGremio(fakeClient as never, store);
+      assert.equal(res.added, 2);
+      assert.equal(res.paused, 1);
+      assert.equal(store.getStreamer("g-sync", "twitch:j2moonvr")?.discordUserId, "999888777");
+      assert.equal(store.getStreamer("g-sync", "twitch:j2moonvr")?.gremioProfileUrl, "https://www.gremioestelar.com/streamer/u-j2");
+      assert.equal(store.getStreamer("g-sync", "twitch:removed_creator")?.enabled, false);
+      assert.equal(store.getStreamer("g-sync", "twitch:manual_creator")?.enabled, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      env.BOT_SYNC_SECRET = prevSecret;
+      store.close();
+    }
+  });
+});
+
+test("notifyLive añade botón a Gremio Estelar y alerta al canal de coordinación si falta canal", async () => {
+  clearMissingChannelAlerts();
+  let sentComponents: any[] = [];
+  let coordAlerts: string[] = [];
+
+  const guildWithChannel = {
+    id: "g-btn",
+    channels: {
+      fetch: async (id: string) =>
+        id === "ch-ann"
+          ? {
+              id,
+              isTextBased: () => true,
+              send: async (payload: { components?: any[] }) => {
+                sentComponents = payload.components ?? [];
+                return { id: "m-1" };
+              },
+            }
+          : null,
+    },
+  };
+  await notifyLive(
+    guildWithChannel as never,
+    { notifyChannelId: "ch-ann", liveRoleId: null, offlineRoleId: null, streamers: [] },
+    makeStreamer({ gremioProfileUrl: "https://www.gremioestelar.com/streamer/u-j2" }),
+    { ok: true, isLive: true, title: "Live", url: "https://www.twitch.tv/j2moonvr" },
+  );
+  assert.equal(sentComponents[0]?.components?.length, 2);
+  assert.equal(sentComponents[0]?.components?.[1]?.data?.label, "✨ Perfil en Gremio Estelar");
+
+  const guildNoChannel = {
+    id: "g-alert",
+    channels: {
+      fetch: async (id: string) =>
+        id === env.AGENT_COORD_CHANNEL
+          ? {
+              id,
+              isTextBased: () => true,
+              send: async (text: string) => {
+                coordAlerts.push(text);
+                return { id: "a-1" };
+              },
+            }
+          : null,
+    },
+  };
+  await notifyLive(
+    guildNoChannel as never,
+    { notifyChannelId: null, liveRoleId: null, offlineRoleId: null, streamers: [] },
+    makeStreamer(),
+    { ok: true, isLive: true, title: "Live", url: "https://www.twitch.tv/j2moonvr" },
+  );
+  assert.equal(coordAlerts.length, 1);
+  assert.match(coordAlerts[0]!, /\/config canal/);
+});
+
+test("POST /api/gremio-webhook valida X-Bot-Secret (401 inválido, 200 válido)", async () => {
+  await withTempDb(async (dbPath) => {
+    const store = new Store(dbPath);
+    const prevSecret = env.BOT_SYNC_SECRET;
+    const prevPort = env.WEB_PANEL_PORT;
+    const prevHost = env.WEB_PANEL_HOST;
+    env.BOT_SYNC_SECRET = "webhook-secret-9876";
+    env.WEB_PANEL_PORT = 4097;
+    env.WEB_PANEL_HOST = "127.0.0.1";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).startsWith("http://127.0.0.1:4097")) return originalFetch(url, init);
+      return new Response(JSON.stringify({ creators: [], linkedMembers: [] }), { status: 200 });
+    };
+
+    startWebServer(
+      { guilds: { cache: new Map() }, user: { tag: "Test#0001" } } as never,
+      store,
+      { lastPollAt: null, isBusy: () => false, pollOnce: async () => ({ total: 0, live: 0, offline: 0, skipped: 0, errors: 0, liveNames: [] }) } as never,
+    );
+    await new Promise((r) => setTimeout(r, 100));
+
+    try {
+      const bad = await fetch("http://127.0.0.1:4097/api/gremio-webhook", {
+        method: "POST",
+        headers: { "X-Bot-Secret": "wrong" },
+      });
+      assert.equal(bad.status, 401);
+
+      const good = await fetch("http://127.0.0.1:4097/api/gremio-webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bot-Secret": "webhook-secret-9876" },
+        body: JSON.stringify({ event: "plan_updated" }),
+      });
+      assert.equal(good.status, 200);
+      const body = (await good.json()) as { ok: boolean; synced: string };
+      assert.equal(body.ok, true);
+      assert.equal(body.synced, "queued");
+    } finally {
+      stopWebServer();
+      globalThis.fetch = originalFetch;
+      env.BOT_SYNC_SECRET = prevSecret;
+      env.WEB_PANEL_PORT = prevPort;
+      env.WEB_PANEL_HOST = prevHost;
+      store.close();
+    }
   });
 });
 

@@ -22,12 +22,18 @@ export interface Streamer {
   /** Mensaje personalizado que acompaña al aviso */
   message: string | null;
   enabled: boolean;
+  /** URL del perfil del creador en Gremio Estelar (opcional) */
+  gremioProfileUrl?: string | null;
+  /** true si el streamer fue sincronizado automáticamente desde Gremio Web */
+  managedByGremio?: boolean;
 }
 
 export interface GuildConfig {
   notifyChannelId: string | null;
   liveRoleId: string | null;
   offlineRoleId: string | null;
+  /** Mapeo opcional rol/plan web -> roleId de Discord (VTUBER, STREAMER, MAID, ASTRO, NOVA, STELLAR) */
+  roleMap?: Record<string, string>;
   streamers: Streamer[];
 }
 

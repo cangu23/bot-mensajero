@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Client } from "discord.js";
 import { env } from "../env.js";
+import { syncCreatorsFromGremio } from "../gremioSync.js";
 import { log } from "../logger.js";
 import type { Monitor } from "../monitor.js";
 import type { Store } from "../store.js";
@@ -311,6 +312,36 @@ export function startWebServer(client: Client, store: Store, monitor: Monitor): 
         "Set-Cookie": `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
       });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    // ── Webhook instantáneo desde Gremio Web ────────────────
+    if (url.pathname === "/api/gremio-webhook" && method === "POST") {
+      const secret = env.BOT_SYNC_SECRET.trim();
+      if (!secret) {
+        sendJson(res, 503, { error: "Webhook no configurado" });
+        return;
+      }
+      const provided = String(req.headers["x-bot-secret"] ?? "").trim();
+      const a = Buffer.from(provided, "utf8");
+      const b = Buffer.from(secret, "utf8");
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        sendJson(res, 401, { error: "No autorizado" });
+        return;
+      }
+      let eventName = "unknown";
+      try {
+        const text = await readBody(req, 32_000);
+        if (text) {
+          const parsed = JSON.parse(text) as { event?: string };
+          if (parsed.event) eventName = String(parsed.event).slice(0, 64);
+        }
+      } catch {
+        // Ignorar cuerpo vacío o inválido tras validar la firma
+      }
+      log(`⚡ [Webhook] Sincronización solicitada por Gremio Web (${eventName})`);
+      void syncCreatorsFromGremio(client, store);
+      sendJson(res, 200, { ok: true, synced: "queued" });
       return;
     }
 

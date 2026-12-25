@@ -86,23 +86,26 @@ export class Store {
         guild_id    TEXT PRIMARY KEY,
         notify_channel_id TEXT,
         live_role_id      TEXT,
-        offline_role_id   TEXT
+        offline_role_id   TEXT,
+        role_map          TEXT
       );
 
       CREATE TABLE IF NOT EXISTS streamers (
-        id               TEXT NOT NULL,
-        guild_id         TEXT NOT NULL,
-        platform         TEXT NOT NULL,
-        channel          TEXT NOT NULL,
-        display_name     TEXT NOT NULL,
-        discord_user_id  TEXT,
-        mention_role_id  TEXT,
-        live_role_id     TEXT,
-        offline_role_id  TEXT,
+        id                TEXT NOT NULL,
+        guild_id          TEXT NOT NULL,
+        platform          TEXT NOT NULL,
+        channel           TEXT NOT NULL,
+        display_name      TEXT NOT NULL,
+        discord_user_id   TEXT,
+        mention_role_id   TEXT,
+        live_role_id      TEXT,
+        offline_role_id   TEXT,
         notify_channel_id TEXT,
-        color            INTEGER,
-        message          TEXT,
-        enabled          INTEGER NOT NULL DEFAULT 1,
+        color             INTEGER,
+        message           TEXT,
+        enabled           INTEGER NOT NULL DEFAULT 1,
+        gremio_profile_url TEXT,
+        managed_by_gremio INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, id),
         FOREIGN KEY (guild_id) REFERENCES guilds(guild_id) ON DELETE CASCADE
       );
@@ -149,6 +152,17 @@ export class Store {
     } catch {
       // Ignorar si la columna ya existe
     }
+    for (const ddl of [
+      "ALTER TABLE guilds ADD COLUMN role_map TEXT",
+      "ALTER TABLE streamers ADD COLUMN gremio_profile_url TEXT",
+      "ALTER TABLE streamers ADD COLUMN managed_by_gremio INTEGER NOT NULL DEFAULT 0",
+    ]) {
+      try {
+        this.db.exec(ddl);
+      } catch {
+        // Ignorar si la columna ya existe
+      }
+    }
 
     // Migraciones automáticas idempotentes al esquema multi-servidor (PK compuesta con guild_id)
     const stateCols = this.db.prepare("PRAGMA table_info(states)").all() as Array<{ name: string; pk: number }>;
@@ -194,27 +208,31 @@ export class Store {
           if (needsStreamersMigration) {
             this.db.exec(`
               CREATE TABLE streamers_v2 (
-                id               TEXT NOT NULL,
-                guild_id         TEXT NOT NULL,
-                platform         TEXT NOT NULL,
-                channel          TEXT NOT NULL,
-                display_name     TEXT NOT NULL,
-                discord_user_id  TEXT,
-                mention_role_id  TEXT,
-                live_role_id     TEXT,
-                offline_role_id  TEXT,
-                notify_channel_id TEXT,
-                color            INTEGER,
-                message          TEXT,
-                enabled          INTEGER NOT NULL DEFAULT 1,
+                id                 TEXT NOT NULL,
+                guild_id           TEXT NOT NULL,
+                platform           TEXT NOT NULL,
+                channel            TEXT NOT NULL,
+                display_name       TEXT NOT NULL,
+                discord_user_id    TEXT,
+                mention_role_id    TEXT,
+                live_role_id       TEXT,
+                offline_role_id    TEXT,
+                notify_channel_id  TEXT,
+                color              INTEGER,
+                message            TEXT,
+                enabled            INTEGER NOT NULL DEFAULT 1,
+                gremio_profile_url TEXT,
+                managed_by_gremio  INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (guild_id, id),
                 FOREIGN KEY (guild_id) REFERENCES guilds(guild_id) ON DELETE CASCADE
               );
               INSERT OR IGNORE INTO streamers_v2
                 (id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
-                 live_role_id, offline_role_id, notify_channel_id, color, message, enabled)
+                 live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
+                 gremio_profile_url, managed_by_gremio)
               SELECT id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
-                     live_role_id, offline_role_id, notify_channel_id, color, message, enabled
+                     live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
+                     gremio_profile_url, managed_by_gremio
               FROM streamers;
               DROP TABLE streamers;
               ALTER TABLE streamers_v2 RENAME TO streamers;
@@ -318,8 +336,13 @@ export class Store {
     `).run(guildId);
 
     const row = this.db.prepare(`
-      SELECT notify_channel_id, live_role_id, offline_role_id FROM guilds WHERE guild_id = ?
-    `).get(guildId) as { notify_channel_id: string | null; live_role_id: string | null; offline_role_id: string | null };
+      SELECT notify_channel_id, live_role_id, offline_role_id, role_map FROM guilds WHERE guild_id = ?
+    `).get(guildId) as {
+      notify_channel_id: string | null;
+      live_role_id: string | null;
+      offline_role_id: string | null;
+      role_map: string | null;
+    };
 
     const streamers = this.getStreamersForGuild(guildId);
 
@@ -327,6 +350,7 @@ export class Store {
       notifyChannelId: row.notify_channel_id,
       liveRoleId:      row.live_role_id,
       offlineRoleId:   row.offline_role_id,
+      roleMap:         fromJson<Record<string, string>>(row.role_map) ?? {},
       streamers,
     };
 
@@ -335,10 +359,21 @@ export class Store {
     return new Proxy(cfg, {
       set: (target, prop, value) => {
         (target as unknown as Record<string, unknown>)[prop as string] = value;
-        if (prop === "notifyChannelId" || prop === "liveRoleId" || prop === "offlineRoleId") {
+        if (
+          prop === "notifyChannelId" ||
+          prop === "liveRoleId" ||
+          prop === "offlineRoleId" ||
+          prop === "roleMap"
+        ) {
           this.db.prepare(`
-            UPDATE guilds SET notify_channel_id = ?, live_role_id = ?, offline_role_id = ? WHERE guild_id = ?
-          `).run(target.notifyChannelId ?? null, target.liveRoleId ?? null, target.offlineRoleId ?? null, guildId);
+            UPDATE guilds SET notify_channel_id = ?, live_role_id = ?, offline_role_id = ?, role_map = ? WHERE guild_id = ?
+          `).run(
+            target.notifyChannelId ?? null,
+            target.liveRoleId ?? null,
+            target.offlineRoleId ?? null,
+            toJson(target.roleMap ?? {}),
+            guildId,
+          );
           this.onChange?.();
         }
         return true;
@@ -365,9 +400,11 @@ export class Store {
       liveRoleId:      (row.live_role_id as string | null) ?? null,
       offlineRoleId:   (row.offline_role_id as string | null) ?? null,
       notifyChannelId: (row.notify_channel_id as string | null) ?? null,
-      color:           (row.color as number | null) ?? null,
-      message:         (row.message as string | null) ?? null,
-      enabled:         Boolean(row.enabled),
+      color:            (row.color as number | null) ?? null,
+      message:          (row.message as string | null) ?? null,
+      enabled:          Boolean(row.enabled),
+      gremioProfileUrl: (row.gremio_profile_url as string | null) ?? null,
+      managedByGremio:  Boolean(row.managed_by_gremio),
     };
   }
 
@@ -381,14 +418,16 @@ export class Store {
     this.db.prepare(`
       INSERT OR REPLACE INTO streamers
         (id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
-         live_role_id, offline_role_id, notify_channel_id, color, message, enabled)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
+         gremio_profile_url, managed_by_gremio)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       streamer.id, guildId, streamer.platform, streamer.channel, streamer.displayName,
       streamer.discordUserId ?? null, streamer.mentionRoleId ?? null,
       streamer.liveRoleId ?? null, streamer.offlineRoleId ?? null,
       streamer.notifyChannelId ?? null, streamer.color ?? null,
       streamer.message ?? null, streamer.enabled ? 1 : 0,
+      streamer.gremioProfileUrl ?? null, streamer.managedByGremio ? 1 : 0,
     );
     this.onChange?.();
   }
@@ -422,15 +461,17 @@ export class Store {
   updateStreamer(guildId: string, streamer: Streamer): void {
     this.db.prepare(`
       UPDATE streamers SET
-        display_name      = ?,
-        discord_user_id   = ?,
-        mention_role_id   = ?,
-        live_role_id      = ?,
-        offline_role_id   = ?,
-        notify_channel_id = ?,
-        color             = ?,
-        message           = ?,
-        enabled           = ?
+        display_name       = ?,
+        discord_user_id    = ?,
+        mention_role_id    = ?,
+        live_role_id       = ?,
+        offline_role_id    = ?,
+        notify_channel_id  = ?,
+        color              = ?,
+        message            = ?,
+        enabled            = ?,
+        gremio_profile_url = ?,
+        managed_by_gremio  = ?
       WHERE id = ? AND guild_id = ?
     `).run(
       streamer.displayName,
@@ -442,6 +483,8 @@ export class Store {
       streamer.color ?? null,
       streamer.message ?? null,
       streamer.enabled ? 1 : 0,
+      streamer.gremioProfileUrl ?? null,
+      streamer.managedByGremio ? 1 : 0,
       streamer.id,
       guildId,
     );
@@ -610,6 +653,7 @@ export class Store {
         notifyChannelId: (g.notify_channel_id as string | null) ?? null,
         liveRoleId: (g.live_role_id as string | null) ?? null,
         offlineRoleId: (g.offline_role_id as string | null) ?? null,
+        roleMap: fromJson<Record<string, string>>(g.role_map as string | null) ?? {},
         streamers: this.getStreamersForGuild(gid),
       };
     }
@@ -624,22 +668,30 @@ export class Store {
       const tx = this.db.transaction(() => {
         for (const [guildId, cfg] of Object.entries(guilds as Record<string, GuildConfig>)) {
           this.db.prepare(`
-            INSERT OR REPLACE INTO guilds (guild_id, notify_channel_id, live_role_id, offline_role_id)
-            VALUES (?, ?, ?, ?)
-          `).run(guildId, cfg.notifyChannelId ?? null, cfg.liveRoleId ?? null, cfg.offlineRoleId ?? null);
+            INSERT OR REPLACE INTO guilds (guild_id, notify_channel_id, live_role_id, offline_role_id, role_map)
+            VALUES (?, ?, ?, ?, ?)
+          `).run(
+            guildId,
+            cfg.notifyChannelId ?? null,
+            cfg.liveRoleId ?? null,
+            cfg.offlineRoleId ?? null,
+            toJson(cfg.roleMap ?? {}),
+          );
 
           for (const s of cfg.streamers ?? []) {
             this.db.prepare(`
               INSERT OR REPLACE INTO streamers
                 (id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
-                 live_role_id, offline_role_id, notify_channel_id, color, message, enabled)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
+                 gremio_profile_url, managed_by_gremio)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
               s.id, guildId, s.platform, s.channel, s.displayName,
               s.discordUserId ?? null, s.mentionRoleId ?? null,
               s.liveRoleId ?? null, s.offlineRoleId ?? null,
               s.notifyChannelId ?? null, s.color ?? null,
               s.message ?? null, s.enabled ? 1 : 0,
+              s.gremioProfileUrl ?? null, s.managedByGremio ? 1 : 0,
             );
           }
         }

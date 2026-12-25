@@ -1,9 +1,33 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, Guild, Message } from "discord.js";
+import { env } from "./env.js";
 import { log } from "./logger.js";
 import { formatDuration, formatNumber, PLATFORM_COLOR, PLATFORM_EMOJI, PLATFORM_LABEL, platformUrl, replacePlaceholders, timeAgo } from "./util.js";
 import type { GuildConfig, Streamer, StreamSnapshot, StreamState } from "./types.js";
 
 const OFFLINE_COLOR = 0x2b2d31;
+const MISSING_CHANNEL_ALERT_COOLDOWN_MS = 6 * 3600_000;
+const missingChannelAlerts = new Map<string, number>();
+
+export function clearMissingChannelAlerts(): void {
+  missingChannelAlerts.clear();
+}
+
+async function alertMissingNotifyChannel(guild: Guild, streamer: Streamer): Promise<void> {
+  const now = Date.now();
+  const last = missingChannelAlerts.get(guild.id) ?? 0;
+  if (now - last < MISSING_CHANNEL_ALERT_COOLDOWN_MS) return;
+  missingChannelAlerts.set(guild.id, now);
+  try {
+    const coord = await guild.channels.fetch(env.AGENT_COORD_CHANNEL);
+    if (coord && coord.isTextBased()) {
+      await coord.send(
+        `⚠️ **Mensajero Estelar**: detecté a **${streamer.displayName}** en directo (${PLATFORM_LABEL[streamer.platform]}), pero este servidor no tiene canal de avisos configurado. Usa \`/config canal\` para fijar uno.`,
+      );
+    }
+  } catch {
+    // Silencioso si no existe el canal de coordinación o no hay permisos
+  }
+}
 
 async function fetchNotifyChannel(guild: Guild, channelId: string | null) {
   if (!channelId) return null;
@@ -68,6 +92,7 @@ export async function notifyLive(
   const channel = await fetchNotifyChannel(guild, channelId);
   if (!channel) {
     log(`⚠️ ${guild.id}: sin canal de avisos para ${streamer.displayName}. Usa /config canal (global) o la opción anuncios al añadir.`);
+    await alertMissingNotifyChannel(guild, streamer);
     return null;
   }
   const parts: string[] = [];
@@ -94,6 +119,14 @@ export async function notifyLive(
       .setLabel(`🔴 Ver directo en ${label}`)
       .setURL(snap.url),
   );
+  if (streamer.gremioProfileUrl && /^https:\/\//i.test(streamer.gremioProfileUrl)) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setStyle(ButtonStyle.Link)
+        .setLabel("✨ Perfil en Gremio Estelar")
+        .setURL(streamer.gremioProfileUrl),
+    );
+  }
 
   try {
     const message = await channel.send({
@@ -173,6 +206,14 @@ export async function markOffline(
         .setLabel(`📺 Ver canal de ${streamer.displayName}`)
         .setURL(channelLink),
     );
+    if (streamer.gremioProfileUrl && /^https:\/\//i.test(streamer.gremioProfileUrl)) {
+      row.addComponents(
+        new ButtonBuilder()
+          .setStyle(ButtonStyle.Link)
+          .setLabel("✨ Perfil en Gremio Estelar")
+          .setURL(streamer.gremioProfileUrl),
+      );
+    }
 
     // Mensaje superior limpio: quita la mención activa de @here para no confundir
     const offlineContent = `🔴 *El directo de **${streamer.displayName}** ha finalizado.*`;
