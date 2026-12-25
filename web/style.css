@@ -563,6 +563,13 @@ main {
   object-fit: cover;
   display: block;
 }
+.avatar-initial {
+  font-family: "Outfit", sans-serif;
+  font-weight: 700;
+  font-size: 1.15rem;
+  color: #fff;
+  user-select: none;
+}
 .streamer-name-group {
   display: flex;
   flex-direction: column;

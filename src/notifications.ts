@@ -39,17 +39,47 @@ async function fetchNotifyChannel(guild: Guild, channelId: string | null) {
   }
 }
 
+function normalizeStreamUrl(url: string | null | undefined): string {
+  return (url ?? "").trim().toLowerCase().replace(/\/+$/, "");
+}
+
+async function findActiveLiveMessage(
+  channel: any,
+  botUserId: string | null,
+  snapUrl: string,
+): Promise<Message | null> {
+  if (typeof channel?.messages?.fetch !== "function") return null;
+  const targetUrl = normalizeStreamUrl(snapUrl);
+  if (!targetUrl) return null;
+  const messages = await channel.messages.fetch({ limit: 15 }).catch(() => null);
+  if (!messages) return null;
+  const cutoff = Date.now() - 12 * 3600_000;
+  for (const msg of messages.values()) {
+    if (botUserId && msg.author?.id !== botUserId) continue;
+    if (typeof msg.createdTimestamp === "number" && msg.createdTimestamp < cutoff) continue;
+    const embed = msg.embeds?.[0];
+    if (!embed) continue;
+    const title = embed.title ?? "";
+    if (title.startsWith("📴") || embed.color === OFFLINE_COLOR) continue;
+    if (normalizeStreamUrl(embed.url) === targetUrl) {
+      return msg as Message;
+    }
+  }
+  return null;
+}
+
 export function buildLiveEmbed(streamer: Streamer, snap: StreamSnapshot): EmbedBuilder {
   const color = streamer.color ?? PLATFORM_COLOR[streamer.platform];
   const label = PLATFORM_LABEL[streamer.platform];
   const startTime = snap.startedAt ? new Date(snap.startedAt).getTime() : Date.now();
   const startUnix = Math.floor(startTime / 1000);
+  const avatarUrl = snap.avatarUrl || streamer.avatarUrl || undefined;
 
   const embed = new EmbedBuilder()
     .setColor(color)
     .setAuthor({
       name: `${streamer.displayName} está en directo`,
-      iconURL: snap.avatarUrl ?? undefined,
+      iconURL: avatarUrl,
       url: snap.url,
     })
     .setTitle(`${PLATFORM_EMOJI[streamer.platform]} ${snap.title || `${streamer.displayName} en ${label}`}`)
@@ -62,7 +92,7 @@ export function buildLiveEmbed(streamer: Streamer, snap: StreamSnapshot): EmbedB
     .setFooter({ text: `Gremio Estelar · ${label}` })
     .setTimestamp(new Date(startTime));
 
-  if (snap.avatarUrl) embed.setThumbnail(snap.avatarUrl);
+  if (avatarUrl) embed.setThumbnail(avatarUrl);
   const mainImage = snap.bannerUrl || snap.thumbnailUrl;
   if (mainImage) embed.setImage(mainImage);
   return embed;
@@ -94,6 +124,11 @@ export async function notifyLive(
     log(`⚠️ ${guild.id}: sin canal de avisos para ${streamer.displayName}. Usa /config canal (global) o la opción anuncios al añadir.`);
     await alertMissingNotifyChannel(guild, streamer);
     return null;
+  }
+  const existing = await findActiveLiveMessage(channel, guild.client?.user?.id ?? null, snap.url);
+  if (existing) {
+    log(`♻️ ${guild.id}: adoptando aviso activo existente (${existing.id}) para ${streamer.displayName} sin duplicar.`);
+    return { message: existing, channelId: channel.id };
   }
   const parts: string[] = [];
   if (streamer.mentionRoleId) {

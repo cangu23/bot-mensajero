@@ -228,7 +228,9 @@ export function startWebServer(client: Client, store: Store, monitor: Monitor): 
         return;
       }
       try {
-        const avatarUrl = await resolveAvatar(platform as any, channel);
+        const avatarUrl =
+          (await resolveAvatar(platform as any, channel)) ??
+          store.findStreamerAvatar(platform, channel);
         if (avatarUrl) {
           res.writeHead(302, {
             Location: avatarUrl,

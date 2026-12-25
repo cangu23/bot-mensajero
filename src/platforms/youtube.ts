@@ -8,6 +8,10 @@ const CHANNEL_ID_IN_HTML = /"channelId":"(UC[\w-]{22})"/;
 const LIVE_KEYWORDS = /\b(live|directo|estreno|premiere|stream(ing)?|en vivo|直播)\b/i;
 /** Re-comprobamos la página de un vídeo no-en-directo solo si es reciente o huele a directo */
 const RECHECK_AGE_HOURS = 6;
+const YT_HEADERS = {
+  Cookie: "CONSENT=YES+1; SOCS=CAI",
+  "Accept-Language": "en-US,en;q=0.9",
+};
 
 interface YtEntry {
   videoId: string;
@@ -243,19 +247,21 @@ async function isVideoLive(videoId: string): Promise<VideoLiveStatus | null> {
 }
 
 async function resolveHandle(handle: string): Promise<{ channelId: string; displayName: string } | null> {
+  const clean = handle.trim().replace(/^@/, "");
+  const encoded = encodeURIComponent(clean);
   const candidates = [
-    `https://www.youtube.com/@${handle}`,
-    `https://www.youtube.com/user/${handle}`,
-    `https://www.youtube.com/c/${handle}`,
+    `https://www.youtube.com/@${encoded}`,
+    `https://www.youtube.com/user/${encoded}`,
+    `https://www.youtube.com/c/${encoded}`,
   ];
   for (const url of candidates) {
     try {
-      const r = await httpGet(url);
+      const r = await httpGet(url, YT_HEADERS);
       if (!r.ok) continue;
       const channelId = CHANNEL_ID_IN_HTML.exec(r.body)?.[1];
       if (!channelId) continue;
       const title = /<title>([\s\S]*?)<\/title>/.exec(r.body)?.[1];
-      return { channelId, displayName: cleanTitle(title ?? handle) };
+      return { channelId, displayName: cleanTitle(title ?? clean) };
     } catch {
       // probamos el siguiente formato de URL
     }
@@ -379,11 +385,13 @@ export async function getYoutubeAvatar(channel: string): Promise<string | null> 
   try {
     const channelUrl = CHANNEL_ID_RE.test(channel)
       ? `https://www.youtube.com/channel/${channel}`
-      : `https://www.youtube.com/@${channel.replace(/^@/, "")}`;
-    const res = await httpGet(channelUrl);
+      : `https://www.youtube.com/@${encodeURIComponent(channel.trim().replace(/^@/, ""))}`;
+    const res = await httpGet(channelUrl, YT_HEADERS);
     if (!res.ok) return null;
-    const match = res.body.match(/<meta property="og:image" content="([^"]+)"/i)
-      || res.body.match(/"avatar":\s*\{\s*"thumbnails":\s*\[\s*\{\s*"url":\s*"([^"]+)"/);
+    const match =
+      res.body.match(/<meta property="og:image" content="([^"]+)"/i) ||
+      res.body.match(/"avatar":\s*\{\s*"thumbnails":\s*\[\s*\{\s*"url":\s*"([^"]+)"/) ||
+      res.body.match(/"decoratedAvatarViewModel"[\s\S]{0,400}?"url":\s*"(https:\/\/yt3\.[^"]+)"/);
     return match && match[1] ? match[1].replace(/&amp;/g, "&") : null;
   } catch {
     return null;

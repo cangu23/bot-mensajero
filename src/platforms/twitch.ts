@@ -71,29 +71,36 @@ export async function getTwitchVodEndTime(channel: string, startedAt: string | n
 }
 
 let token: { access: string; expiresAt: number } | null = null;
+let tokenInFlight: Promise<string | null> | null = null;
 
 async function ensureToken(): Promise<string | null> {
   if (token && token.expiresAt > Date.now() + 60_000) return token.access;
   if (!twitchConfigured()) return null;
-  try {
-    const res = await fetch("https://id.twitch.tv/oauth2/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: env.TWITCH_CLIENT_ID!,
-        client_secret: env.TWITCH_CLIENT_SECRET!,
-        grant_type: "client_credentials",
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    const data = (await res.json()) as { access_token?: string; expires_in?: number };
-    if (!data.access_token) return null;
-    token = { access: data.access_token, expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000 };
-    return token.access;
-  } catch (e) {
-    log("⚠️ Twitch: error obteniendo token:", e instanceof Error ? e.message : String(e));
-    return null;
-  }
+  if (tokenInFlight) return tokenInFlight;
+  tokenInFlight = (async () => {
+    try {
+      const res = await fetch("https://id.twitch.tv/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: env.TWITCH_CLIENT_ID!,
+          client_secret: env.TWITCH_CLIENT_SECRET!,
+          grant_type: "client_credentials",
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data = (await res.json()) as { access_token?: string; expires_in?: number };
+      if (!data.access_token) return null;
+      token = { access: data.access_token, expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000 };
+      return token.access;
+    } catch (e) {
+      log("⚠️ Twitch: error obteniendo token:", e instanceof Error ? e.message : String(e));
+      return null;
+    } finally {
+      tokenInFlight = null;
+    }
+  })();
+  return tokenInFlight;
 }
 
 async function helix<T>(path: string): Promise<T | null> {
@@ -115,16 +122,69 @@ async function helix<T>(path: string): Promise<T | null> {
   return null;
 }
 
+const VALID_LOGIN_RE = /^[a-z0-9_]{1,25}$/;
+const MISSING_USER_TTL_MS = 10 * 60_000;
 const userCache = new Map<string, { user: TwitchUser; expiresAt: number }>();
+const missingUserCache = new Map<string, number>();
+
+export function clearTwitchCachesForTest(): void {
+  token = null;
+  tokenInFlight = null;
+  userCache.clear();
+  missingUserCache.clear();
+}
+
+export async function prefetchTwitchUsers(channels: string[]): Promise<void> {
+  if (!twitchConfigured()) return;
+  const now = Date.now();
+  const pending = [...new Set(channels.map((c) => c.trim().toLowerCase()))].filter((login) => {
+    if (!VALID_LOGIN_RE.test(login)) return false;
+    const hit = userCache.get(login);
+    if (hit && hit.expiresAt > now) return false;
+    const missExp = missingUserCache.get(login);
+    if (missExp && missExp > now) return false;
+    return true;
+  });
+
+  for (let i = 0; i < pending.length; i += 100) {
+    const chunk = pending.slice(i, i + 100);
+    const query = chunk.map((login) => `login=${encodeURIComponent(login)}`).join("&");
+    const users = await helix<TwitchUser[]>(`users?${query}`);
+    if (users === null) continue;
+    const found = new Set<string>();
+    const expiresAt = Date.now() + 3_600_000;
+    for (const user of users) {
+      const login = user.login.toLowerCase();
+      userCache.set(login, { user, expiresAt });
+      missingUserCache.delete(login);
+      found.add(login);
+    }
+    const missExpiresAt = Date.now() + MISSING_USER_TTL_MS;
+    for (const login of chunk) {
+      if (!found.has(login)) missingUserCache.set(login, missExpiresAt);
+    }
+  }
+}
 
 async function getUser(login: string): Promise<TwitchUser | null> {
-  const key = login.toLowerCase();
+  const key = login.trim().toLowerCase();
+  if (!VALID_LOGIN_RE.test(key)) return null;
+  const now = Date.now();
   const hit = userCache.get(key);
-  if (hit && hit.expiresAt > Date.now()) return hit.user;
+  if (hit && hit.expiresAt > now) return hit.user;
   if (hit) userCache.delete(key);
+  const missExp = missingUserCache.get(key);
+  if (missExp && missExp > now) return null;
+  if (missExp) missingUserCache.delete(key);
   const users = await helix<TwitchUser[]>(`users?login=${encodeURIComponent(key)}`);
-  const user = users?.[0] ?? null;
-  if (user) userCache.set(key, { user, expiresAt: Date.now() + 3_600_000 });
+  if (users === null) return null;
+  const user = users[0] ?? null;
+  if (user) {
+    userCache.set(key, { user, expiresAt: Date.now() + 3_600_000 });
+    missingUserCache.delete(key);
+  } else {
+    missingUserCache.set(key, Date.now() + MISSING_USER_TTL_MS);
+  }
   return user;
 }
 

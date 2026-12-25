@@ -26,6 +26,8 @@ export interface Streamer {
   gremioProfileUrl?: string | null;
   /** true si el streamer fue sincronizado automáticamente desde Gremio Web */
   managedByGremio?: boolean;
+  /** URL de avatar de respaldo proveniente de Gremio Web */
+  avatarUrl?: string | null;
 }
 
 export interface GuildConfig {

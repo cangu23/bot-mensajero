@@ -14,6 +14,7 @@ interface CreatorProfileItem {
   youtubeUrl?: string | null;
   kickUrl?: string | null;
   themeColor?: string | null;
+  avatarUrl?: string | null;
   isApproved?: boolean;
   profileType?: "vtuber" | "streamer";
   profileUrl?: string | null;
@@ -22,6 +23,7 @@ interface CreatorProfileItem {
     id: string;
     username: string;
     role?: string;
+    avatarUrl?: string | null;
   };
 }
 
@@ -52,6 +54,7 @@ interface ParsedStreamTarget {
   color: number | null;
   discordId: string | null;
   profileUrl: string | null;
+  avatarUrl: string | null;
 }
 
 const ytHandleCache = new Map<string, string>();
@@ -79,6 +82,8 @@ export function extractStreamTargets(
   const color = parseColor(profile.themeColor ?? null);
   const discordId = profile.discordId?.trim() || null;
   const profileUrl = buildProfileUrl(profile, fallbackType);
+  const rawAvatar = (profile.avatarUrl || profile.user?.avatarUrl || "").trim();
+  const avatarUrl = /^https?:\/\//i.test(rawAvatar) ? rawAvatar : null;
 
   // 1. Twitch
   if (profile.twitchUrl) {
@@ -91,23 +96,31 @@ export function extractStreamTargets(
         color,
         discordId,
         profileUrl,
+        avatarUrl,
       });
     }
   }
 
   // 2. YouTube (@handle o /channel/UC...)
   if (profile.youtubeUrl) {
-    const matchHandle = profile.youtubeUrl.match(/(?:youtube\.com\/|youtu\.be\/)(@[a-zA-Z0-9_\-\.]+)/i);
+    const matchHandle = profile.youtubeUrl.match(/(?:youtube\.com\/|youtu\.be\/)(@[^/?#\s]+)/i);
     const matchChannel = profile.youtubeUrl.match(/(?:youtube\.com\/channel\/)(UC[a-zA-Z0-9_\-]{22})/i);
 
     if (matchHandle && matchHandle[1]) {
+      let handle = matchHandle[1];
+      try {
+        handle = decodeURIComponent(handle);
+      } catch {
+        // conservar handle original si no es un URI válido
+      }
       targets.push({
         platform: "youtube",
-        channel: matchHandle[1],
+        channel: handle,
         displayName,
         color,
         discordId,
         profileUrl,
+        avatarUrl,
       });
     } else if (matchChannel && matchChannel[1]) {
       targets.push({
@@ -117,6 +130,7 @@ export function extractStreamTargets(
         color,
         discordId,
         profileUrl,
+        avatarUrl,
       });
     }
   }
@@ -132,6 +146,7 @@ export function extractStreamTargets(
         color,
         discordId,
         profileUrl,
+        avatarUrl,
       });
     }
   }
@@ -346,6 +361,7 @@ export async function syncCreatorsFromGremio(
             enabled: true,
             gremioProfileUrl: target.profileUrl ?? null,
             managedByGremio: true,
+            avatarUrl: target.avatarUrl ?? null,
           };
 
           store.addStreamer(guild.id, newStreamer);
@@ -362,6 +378,10 @@ export async function syncCreatorsFromGremio(
           }
           if (target.profileUrl && existing.gremioProfileUrl !== target.profileUrl) {
             existing.gremioProfileUrl = target.profileUrl;
+            dirty = true;
+          }
+          if (target.avatarUrl && existing.avatarUrl !== target.avatarUrl) {
+            existing.avatarUrl = target.avatarUrl;
             dirty = true;
           }
           if (!existing.managedByGremio) {

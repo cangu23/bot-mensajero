@@ -3,7 +3,7 @@ import { env, twitchConfigured } from "../env.js";
 import { log } from "../logger.js";
 import { Monitor } from "../monitor.js";
 import { adapters } from "../platforms/index.js";
-import { getTwitchAvatar } from "../platforms/twitch.js";
+import { getTwitchAvatar, prefetchTwitchUsers } from "../platforms/twitch.js";
 import { getKickAvatar } from "../platforms/kick.js";
 import { getYoutubeAvatar } from "../platforms/youtube.js";
 import { applyOffline } from "../roles.js";
@@ -85,6 +85,17 @@ function resolveMemberName(guild: Guild, userId: string): Promise<string | null>
     try {
       const member = guild.members.cache.get(userId) ?? (await guild.members.fetch(userId));
       return member?.user.tag ?? null;
+    } catch {
+      return null;
+    }
+  });
+}
+
+function resolveMemberAvatar(guild: Guild, userId: string): Promise<string | null> {
+  return cachedName(`member-avatar:${guild.id}:${userId}`, async () => {
+    try {
+      const member = guild.members.cache.get(userId) ?? (await guild.members.fetch(userId));
+      return member?.displayAvatarURL({ size: 256 }) ?? null;
     } catch {
       return null;
     }
@@ -176,20 +187,28 @@ async function apiGetConfig(ctx: ApiContext): Promise<void> {
   const guild = await resolveGuild(ctx);
   if (!guild) return;
   const cfg = ctx.store.getGuild(guild.id);
+  const twitchChannels = cfg.streamers.filter((s) => s.platform === "twitch").map((s) => s.channel);
+  if (twitchChannels.length > 0) {
+    await prefetchTwitchUsers(twitchChannels).catch(() => {});
+  }
   const streamers = await Promise.all(
     cfg.streamers.map(async (s) => {
       const st = ctx.store.getState(guild.id, s.id);
-      let avatarUrl = avatarCache.get(`${s.platform}:${s.channel.toLowerCase()}`)?.url ?? null;
-      if (!avatarUrl) {
+      let platformAvatar = avatarCache.get(`${s.platform}:${s.channel.toLowerCase()}`)?.url ?? null;
+      if (!platformAvatar) {
         try {
-          avatarUrl = await resolveAvatar(s.platform, s.channel);
+          platformAvatar = await resolveAvatar(s.platform, s.channel);
         } catch {
-          avatarUrl = null;
+          platformAvatar = null;
         }
       }
+      const storedAvatar = s.avatarUrl && /^https?:\/\//i.test(s.avatarUrl) ? s.avatarUrl : null;
+      const discordAvatar = s.discordUserId ? await resolveMemberAvatar(guild, s.discordUserId) : null;
+      const candidates = [...new Set([platformAvatar, storedAvatar, discordAvatar].filter((u): u is string => Boolean(u)))];
       return {
         ...s,
-        avatarUrl: avatarUrl ?? `/api/avatar?platform=${s.platform}&channel=${encodeURIComponent(s.channel)}`,
+        avatarUrl: candidates[0] ?? null,
+        fallbackAvatarUrl: candidates[1] ?? null,
         url: platformUrl(s.platform, s.channel),
         live: st.isLive,
         liveTitle: st.title,

@@ -106,6 +106,7 @@ export class Store {
         enabled           INTEGER NOT NULL DEFAULT 1,
         gremio_profile_url TEXT,
         managed_by_gremio INTEGER NOT NULL DEFAULT 0,
+        avatar_url        TEXT,
         PRIMARY KEY (guild_id, id),
         FOREIGN KEY (guild_id) REFERENCES guilds(guild_id) ON DELETE CASCADE
       );
@@ -156,6 +157,7 @@ export class Store {
       "ALTER TABLE guilds ADD COLUMN role_map TEXT",
       "ALTER TABLE streamers ADD COLUMN gremio_profile_url TEXT",
       "ALTER TABLE streamers ADD COLUMN managed_by_gremio INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE streamers ADD COLUMN avatar_url TEXT",
     ]) {
       try {
         this.db.exec(ddl);
@@ -223,16 +225,17 @@ export class Store {
                 enabled            INTEGER NOT NULL DEFAULT 1,
                 gremio_profile_url TEXT,
                 managed_by_gremio  INTEGER NOT NULL DEFAULT 0,
+                avatar_url         TEXT,
                 PRIMARY KEY (guild_id, id),
                 FOREIGN KEY (guild_id) REFERENCES guilds(guild_id) ON DELETE CASCADE
               );
               INSERT OR IGNORE INTO streamers_v2
                 (id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
                  live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
-                 gremio_profile_url, managed_by_gremio)
+                 gremio_profile_url, managed_by_gremio, avatar_url)
               SELECT id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
                      live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
-                     gremio_profile_url, managed_by_gremio
+                     gremio_profile_url, managed_by_gremio, avatar_url
               FROM streamers;
               DROP TABLE streamers;
               ALTER TABLE streamers_v2 RENAME TO streamers;
@@ -405,6 +408,7 @@ export class Store {
       enabled:          Boolean(row.enabled),
       gremioProfileUrl: (row.gremio_profile_url as string | null) ?? null,
       managedByGremio:  Boolean(row.managed_by_gremio),
+      avatarUrl:        (row.avatar_url as string | null) ?? null,
     };
   }
 
@@ -419,8 +423,8 @@ export class Store {
       INSERT OR REPLACE INTO streamers
         (id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
          live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
-         gremio_profile_url, managed_by_gremio)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         gremio_profile_url, managed_by_gremio, avatar_url)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       streamer.id, guildId, streamer.platform, streamer.channel, streamer.displayName,
       streamer.discordUserId ?? null, streamer.mentionRoleId ?? null,
@@ -428,6 +432,7 @@ export class Store {
       streamer.notifyChannelId ?? null, streamer.color ?? null,
       streamer.message ?? null, streamer.enabled ? 1 : 0,
       streamer.gremioProfileUrl ?? null, streamer.managedByGremio ? 1 : 0,
+      streamer.avatarUrl ?? null,
     );
     this.onChange?.();
   }
@@ -448,6 +453,13 @@ export class Store {
       SELECT * FROM streamers WHERE id = ? AND guild_id = ?
     `).get(streamerId, guildId) as Record<string, unknown> | undefined;
     return row ? this.rowToStreamer(row) : undefined;
+  }
+
+  findStreamerAvatar(platform: string, channel: string): string | null {
+    const row = this.db.prepare(`
+      SELECT avatar_url FROM streamers WHERE platform = ? AND lower(channel) = lower(?) AND avatar_url IS NOT NULL AND avatar_url != '' LIMIT 1
+    `).get(platform, channel) as { avatar_url?: string | null } | undefined;
+    return row?.avatar_url ?? null;
   }
 
   streamerCount(guildId: string): number {
@@ -471,7 +483,8 @@ export class Store {
         message            = ?,
         enabled            = ?,
         gremio_profile_url = ?,
-        managed_by_gremio  = ?
+        managed_by_gremio  = ?,
+        avatar_url         = ?
       WHERE id = ? AND guild_id = ?
     `).run(
       streamer.displayName,
@@ -485,6 +498,7 @@ export class Store {
       streamer.enabled ? 1 : 0,
       streamer.gremioProfileUrl ?? null,
       streamer.managedByGremio ? 1 : 0,
+      streamer.avatarUrl ?? null,
       streamer.id,
       guildId,
     );
@@ -683,8 +697,8 @@ export class Store {
               INSERT OR REPLACE INTO streamers
                 (id, guild_id, platform, channel, display_name, discord_user_id, mention_role_id,
                  live_role_id, offline_role_id, notify_channel_id, color, message, enabled,
-                 gremio_profile_url, managed_by_gremio)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 gremio_profile_url, managed_by_gremio, avatar_url)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
               s.id, guildId, s.platform, s.channel, s.displayName,
               s.discordUserId ?? null, s.mentionRoleId ?? null,
@@ -692,6 +706,7 @@ export class Store {
               s.notifyChannelId ?? null, s.color ?? null,
               s.message ?? null, s.enabled ? 1 : 0,
               s.gremioProfileUrl ?? null, s.managedByGremio ? 1 : 0,
+              s.avatarUrl ?? null,
             );
           }
         }

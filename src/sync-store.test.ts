@@ -8,6 +8,7 @@ import { extractStreamTargets, syncCreatorsFromGremio } from "./gremioSync.js";
 import { Monitor } from "./monitor.js";
 import { clearMissingChannelAlerts, notifyLive } from "./notifications.js";
 import { adapters } from "./platforms/index.js";
+import { clearTwitchCachesForTest, getTwitchAvatar, prefetchTwitchUsers } from "./platforms/twitch.js";
 import { env } from "./env.js";
 import { Store } from "./store.js";
 import type { Streamer } from "./types.js";
@@ -149,6 +150,7 @@ test("extractStreamTargets extrae Twitch, Kick y themeColor de J2Moon", () => {
     color: 0x8a2be2,
     discordId: null,
     profileUrl: null,
+    avatarUrl: null,
   });
   assert.deepEqual(targets[1], {
     platform: "kick",
@@ -157,10 +159,21 @@ test("extractStreamTargets extrae Twitch, Kick y themeColor de J2Moon", () => {
     color: 0x8a2be2,
     discordId: null,
     profileUrl: null,
+    avatarUrl: null,
   });
+
+  const ytTargets = extractStreamTargets({
+    id: "v-guren",
+    displayName: "Guren_VT",
+    youtubeUrl: "https://www.youtube.com/@Guren_ryū",
+    avatarUrl: "https://res.cloudinary.com/demo/guren.webp",
+  });
+  assert.equal(ytTargets.length, 1);
+  assert.equal(ytTargets[0]?.channel, "@Guren_ryū");
+  assert.equal(ytTargets[0]?.avatarUrl, "https://res.cloudinary.com/demo/guren.webp");
 });
 
-test("Store preserva gremioProfileUrl, managedByGremio y roleMap en exportJson/importJson", async () => {
+test("Store preserva gremioProfileUrl, managedByGremio, avatarUrl y roleMap en exportJson/importJson", async () => {
   await withTempDb((dbPath) => {
     const store = new Store(dbPath);
     try {
@@ -171,8 +184,10 @@ test("Store preserva gremioProfileUrl, managedByGremio y roleMap en exportJson/i
         makeStreamer({
           gremioProfileUrl: "https://www.gremioestelar.com/streamer/u-j2",
           managedByGremio: true,
+          avatarUrl: "https://res.cloudinary.com/demo/j2.webp",
         }),
       );
+      assert.equal(store.findStreamerAvatar("twitch", "J2MoonVR"), "https://res.cloudinary.com/demo/j2.webp");
       const exported = store.exportJson();
 
       const store2 = new Store(dbPath.replace("store.db", "store2.db"));
@@ -182,6 +197,8 @@ test("Store preserva gremioProfileUrl, managedByGremio y roleMap en exportJson/i
         const s = store2.getStreamer("g-1", "twitch:j2moonvr");
         assert.equal(s?.gremioProfileUrl, "https://www.gremioestelar.com/streamer/u-j2");
         assert.equal(s?.managedByGremio, true);
+        assert.equal(s?.avatarUrl, "https://res.cloudinary.com/demo/j2.webp");
+        assert.equal(store2.findStreamerAvatar("twitch", "j2moonvr"), "https://res.cloudinary.com/demo/j2.webp");
       } finally {
         store2.close();
       }
@@ -437,4 +454,113 @@ test("Monitor no marca en vivo si falla notifyLive y usa canal de respaldo cuand
       store.close();
     }
   });
+});
+
+test("notifyLive adopta aviso en vivo activo (<12h) y envía uno nuevo si el previo está finalizado", async () => {
+  let sendCount = 0;
+  const makeGuild = (recentMessages: any[]) => ({
+    id: "g-dedup",
+    client: { user: { id: "bot-1" } },
+    channels: {
+      fetch: async () => ({
+        id: "ch-dedup",
+        isTextBased: () => true,
+        messages: {
+          fetch: async () => new Map(recentMessages.map((m) => [m.id, m])),
+        },
+        send: async () => {
+          sendCount++;
+          return { id: `sent-${sendCount}` };
+        },
+      }),
+    },
+  });
+
+  const activeMsg = {
+    id: "msg-live-1",
+    author: { id: "bot-1" },
+    createdTimestamp: Date.now() - 10 * 60_000,
+    embeds: [{ url: "https://www.twitch.tv/j2moonvr/", title: "🟣 En vivo", color: 0x9146ff }],
+  };
+  const adopted = await notifyLive(
+    makeGuild([activeMsg]) as never,
+    { notifyChannelId: "ch-dedup", liveRoleId: null, offlineRoleId: null, streamers: [] },
+    makeStreamer(),
+    { ok: true, isLive: true, title: "Live", url: "https://www.twitch.tv/j2moonvr" },
+  );
+  assert.equal(adopted?.message.id, "msg-live-1");
+  assert.equal(sendCount, 0);
+
+  const offlineMsg = {
+    id: "msg-off-1",
+    author: { id: "bot-1" },
+    createdTimestamp: Date.now() - 10 * 60_000,
+    embeds: [{ url: "https://www.twitch.tv/j2moonvr", title: "📴 Directo finalizado — J2Moon", color: 0x2b2d31 }],
+  };
+  const fresh = await notifyLive(
+    makeGuild([offlineMsg]) as never,
+    { notifyChannelId: "ch-dedup", liveRoleId: null, offlineRoleId: null, streamers: [] },
+    makeStreamer(),
+    { ok: true, isLive: true, title: "Live", url: "https://www.twitch.tv/j2moonvr" },
+  );
+  assert.equal(fresh?.message.id, "sent-1");
+  assert.equal(sendCount, 1);
+});
+
+test("prefetchTwitchUsers agrupa logins en una llamada Helix y deduplica OAuth concurrente", async () => {
+  const originalFetch = globalThis.fetch;
+  const prevId = env.TWITCH_CLIENT_ID;
+  const prevSecret = env.TWITCH_CLIENT_SECRET;
+  env.TWITCH_CLIENT_ID = "test-cid";
+  env.TWITCH_CLIENT_SECRET = "test-csecret";
+  clearTwitchCachesForTest();
+
+  let oauthCalls = 0;
+  const helixUrls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("id.twitch.tv/oauth2/token")) {
+      oauthCalls++;
+      await new Promise((r) => setTimeout(r, 25));
+      return new Response(JSON.stringify({ access_token: "tok-1", expires_in: 3600 }), { status: 200 });
+    }
+    if (url.includes("api.twitch.tv/helix/users")) {
+      helixUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: "1", login: "j2moonvr", display_name: "J2Moon", profile_image_url: "https://cdn/j2.png", offline_image_url: "" },
+            { id: "2", login: "meiro_kawa", display_name: "Meiro", profile_image_url: "https://cdn/meiro.png", offline_image_url: "" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  try {
+    await Promise.all([getTwitchAvatar("j2moonvr"), getTwitchAvatar("meiro_kawa")]);
+    assert.equal(oauthCalls, 1);
+
+    clearTwitchCachesForTest();
+    oauthCalls = 0;
+    helixUrls.length = 0;
+
+    await prefetchTwitchUsers(["J2MoonVR", "meiro_kawa", "invalid!handle", "missing_user"]);
+    assert.equal(oauthCalls, 1);
+    assert.equal(helixUrls.length, 1);
+    assert.match(helixUrls[0]!, /login=j2moonvr/);
+    assert.match(helixUrls[0]!, /login=meiro_kawa/);
+    assert.match(helixUrls[0]!, /login=missing_user/);
+    assert.doesNotMatch(helixUrls[0]!, /invalid/);
+    assert.equal(await getTwitchAvatar("j2moonvr"), "https://cdn/j2.png");
+    assert.equal(await getTwitchAvatar("missing_user"), null);
+    assert.equal(helixUrls.length, 1);
+  } finally {
+    clearTwitchCachesForTest();
+    globalThis.fetch = originalFetch;
+    env.TWITCH_CLIENT_ID = prevId;
+    env.TWITCH_CLIENT_SECRET = prevSecret;
+  }
 });

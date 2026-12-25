@@ -267,22 +267,35 @@ function renderStreamers() {
     avatar.style.borderColor = colorHex;
     avatar.style.background = `${colorHex}18`;
 
-    const avatarSrc = s.avatarUrl || `/api/avatar?platform=${s.platform}&channel=${encodeURIComponent(s.channel)}`;
-    const img = document.createElement("img");
-    img.className = "avatar-img";
-    img.src = avatarSrc;
-    img.alt = s.displayName || s.channel;
-    img.loading = "lazy";
-    img.onerror = () => {
-      img.style.display = "none";
+    const showAvatarInitial = () => {
       if (!avatar.querySelector(".avatar-fallback")) {
         const fallback = document.createElement("span");
-        fallback.className = "avatar-fallback";
-        fallback.textContent = PLATFORM_EMOJI[s.platform] || "📡";
+        fallback.className = "avatar-fallback avatar-initial";
+        fallback.textContent = ((s.displayName || s.channel || "?").trim().charAt(0) || "?").toUpperCase();
         avatar.appendChild(fallback);
       }
     };
-    avatar.appendChild(img);
+
+    if (s.avatarUrl) {
+      const img = document.createElement("img");
+      img.className = "avatar-img";
+      img.referrerPolicy = "no-referrer";
+      img.src = s.avatarUrl;
+      img.alt = s.displayName || s.channel;
+      img.loading = "lazy";
+      img.onerror = () => {
+        if (s.fallbackAvatarUrl && img.dataset.fallbackTried !== "1") {
+          img.dataset.fallbackTried = "1";
+          img.src = s.fallbackAvatarUrl;
+          return;
+        }
+        img.style.display = "none";
+        showAvatarInitial();
+      };
+      avatar.appendChild(img);
+    } else {
+      showAvatarInitial();
+    }
 
     const nameGroup = document.createElement("div");
     nameGroup.className = "streamer-name-group";
